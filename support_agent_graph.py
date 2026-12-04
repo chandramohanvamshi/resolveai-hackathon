@@ -54,7 +54,27 @@ from langchain_groq import ChatGroq
 from supabase import create_client
 
 # llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0)
-llm = ChatGroq(model="llama-3.1-8b-instant", temperature=0)
+_MODELS = [
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "openai/gpt-oss-20b",
+    "gemma2-9b-it",
+    "mixtral-8x7b-32768",
+]
+
+class _FallbackLLM:
+    def invoke(self, prompt):
+        last_error = None
+        for model_name in _MODELS:
+            try:
+                return ChatGroq(model=model_name, temperature=0).invoke(prompt)
+            except Exception as e:
+                last_error = e
+                print(f"[LLM] {model_name} failed: {e}")
+        raise last_error
+
+llm = _FallbackLLM()
 
 # ---------------------------------------------------------------------------
 # Supabase setup - pulled from environment variables, never hardcoded.
