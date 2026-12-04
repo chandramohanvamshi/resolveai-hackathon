@@ -582,30 +582,37 @@ class LoginRequest(BaseModel):
 import traceback   # <-- put this at the TOP of the file with the other imports
 
 @app_api.post("/signup")
+
 def signup(request: SignupRequest):
     try:
         result = supabase.auth.sign_up({
             "email": request.email,
             "password": request.password,
+            "options": {
+                "data": {
+                    "upi_id": request.upi_id
+                }
+            }
         })
 
         user = result.user
-        if user is None:
-            return {"error": "Signup failed. The email may already be registered."}
 
-        supabase.table("profiles").insert({
-            "user_id": user.id,
-            "email": request.email,
-            "upi_id": request.upi_id,
-        }).execute()
+        if user is None:
+            return {
+                "error": "Signup failed. Please try again."
+            }
 
         return {
             "message": "Signup successful. Please check your email to confirm your account, then log in."
         }
 
-    except Exception:
+    except Exception as e:
+        print("Signup error:", str(e))
         traceback.print_exc()
-        raise
+        return {
+            "error": "Signup failed. Please try again."
+        }
+
 
 
 @app_api.post("/login")
