@@ -19,6 +19,7 @@ do NOT hardcode them anywhere in this file):
     SUPABASE_URL           - your Supabase project URL
     SUPABASE_KEY            - your Supabase SERVICE ROLE key (not the public/anon key -
                                needed so the backend can write regardless of RLS policies)
+    GOOGLE_API_KEY         - Gemini API key used by langchain-google-genai
     GMAIL_ADDRESS           - the Gmail address that will send approval emails
     GMAIL_APP_PASSWORD      - a Gmail "App Password" (generate at
                                https://myaccount.google.com/apppasswords,
@@ -42,8 +43,6 @@ import json
 import secrets
 import smtplib
 from email.mime.text import MIMEText
-import traceback
-import traceback
 from typing import TypedDict, Literal, Optional
 
 from dotenv import load_dotenv
@@ -560,7 +559,10 @@ app_api = FastAPI()
 
 app_api.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[
+        "https://resolveai-hackathon.vercel.app",
+        "http://localhost:5173",
+    ],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -579,40 +581,27 @@ class LoginRequest(BaseModel):
     email: str
     password: str
 
-import traceback   # <-- put this at the TOP of the file with the other imports
 
 @app_api.post("/signup")
-
 def signup(request: SignupRequest):
     try:
         result = supabase.auth.sign_up({
             "email": request.email,
             "password": request.password,
-            "options": {
-                "data": {
-                    "upi_id": request.upi_id
-                }
-            }
         })
-
         user = result.user
-
         if user is None:
-            return {
-                "error": "Signup failed. Please try again."
-            }
+            return {"error": "Signup failed. The email may already be registered."}
 
-        return {
-            "message": "Signup successful. Please check your email to confirm your account, then log in."
-        }
+        supabase.table("profiles").insert({
+            "user_id": user.id,
+            "email": request.email,
+            "upi_id": request.upi_id,
+        }).execute()
 
+        return {"message": "Signup successful. Please check your email to confirm your account, then log in."}
     except Exception as e:
-        print("Signup error:", str(e))
-        traceback.print_exc()
-        return {
-            "error": "Signup failed. Please try again."
-        }
-
+        return {"error": str(e)}
 
 
 @app_api.post("/login")
