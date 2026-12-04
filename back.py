@@ -6,9 +6,10 @@ LangGraph workflow: Understand -> Retrieve Context -> Reason & Decide
 Includes:
     - Signup / Login using Supabase Auth
     - Refunds are NOT auto-processed. A "pending refund" is created and an
-      email is sent to the manager with Approve / Reject links. The refund
-      only actually happens once the manager clicks Approve, and it is sent
-      to the customer's UPI ID on file.
+      email is sent to the manager with a review link. The manager confirms
+      on a page and submits a POST request to Approve or Reject. Approving
+      only marks the refund as approved in the database. It does NOT move
+      money - a payment gateway integration is still required for payouts.
     - Order tracking, general Q&A, greetings all handled directly.
 
 Install:
@@ -17,15 +18,16 @@ Install:
 Required environment variables (set these in Render's Environment tab -
 do NOT hardcode them anywhere in this file):
     SUPABASE_URL           - your Supabase project URL
-    SUPABASE_KEY            - your Supabase SERVICE ROLE key (not the public/anon key -
+    SUPABASE_KEY           - your Supabase SERVICE ROLE key (not the public/anon key -
                                needed so the backend can write regardless of RLS policies)
-    GMAIL_ADDRESS           - the Gmail address that will send approval emails
-    GMAIL_APP_PASSWORD      - a Gmail "App Password" (generate at
+    GOOGLE_API_KEY         - Gemini API key used by langchain-google-genai
+    GMAIL_ADDRESS          - the Gmail address that will send approval emails
+    GMAIL_APP_PASSWORD     - a Gmail "App Password" (generate at
                                https://myaccount.google.com/apppasswords,
                                requires 2-Step Verification to be turned on)
-    MANAGER_EMAIL           - where refund-approval emails should be sent
-    BASE_URL                - public base URL of this API, used to build the
-                               approve/reject links in the email
+    MANAGER_EMAIL          - where refund-approval emails should be sent
+    BASE_URL               - public base URL of this API, used to build the
+                               review links in the email
                                (e.g. https://resolveai-hackathon.onrender.com)
 
 Run locally:
@@ -42,6 +44,7 @@ import json
 import secrets
 import smtplib
 from email.mime.text import MIMEText
+from html import escape
 from typing import TypedDict, Literal, Optional
 
 from dotenv import load_dotenv
@@ -234,6 +237,11 @@ Return ONLY JSON, no other text:
         decision = "escalate"
         reasoning = "Defaulted to escalation because the decision engine returned an unreadable response."
 
+    # Only accept the two known values. Anything else goes to a human.
+    if decision not in ("auto_resolve", "escalate"):
+        decision = "escalate"
+        reasoning = "Defaulted to escalation because the decision engine returned an unexpected value."
+
     return {**state, "decision": decision, "reasoning": reasoning}
 
 
@@ -379,8 +387,8 @@ graph.add_conditional_edges(
 
 graph.add_edge("auto_resolve", "audit_trail")
 graph.add_edge("escalate", "audit_trail")
-graph.add_edge("needs_info", END)
-graph.add_edge("answered", END)
+graph.add_edge("needs_info", "audit_trail")
+graph.add_edge("answered", "audit_trail")
 graph.add_edge("audit_trail", END)
 
 app = graph.compile()
@@ -507,16 +515,14 @@ def _send_email(to_address, subject, body):
 
 
 def send_manager_approval_email(order_id, reasoning, upi_id, token):
-    approve_url = f"{BASE_URL}/refund/approve/{token}"
-    reject_url = f"{BASE_URL}/refund/reject/{token}"
+    review_url = f"{BASE_URL}/refund/review/{token}"
 
     body = (
-        f"A refund needs your approval.\n\n"
+        f"A refund needs your review.\n\n"
         f"Order ID: {order_id}\n"
         f"Reason: {reasoning}\n"
         f"Refund destination (UPI ID): {upi_id or 'not on file'}\n\n"
-        f"Approve: {approve_url}\n"
-        f"Reject: {reject_url}\n"
+        f"Review and decide here: {review_url}\n"
     )
     _send_email(MANAGER_EMAIL, f"Refund approval needed - Order {order_id}", body)
 
@@ -526,8 +532,8 @@ def send_customer_approved_email(customer_email, order_id, upi_id):
         print(f"[EMAIL] No customer email on file for order {order_id}, skipping confirmation.")
         return
     body = (
-        f"Good news! Your refund for order {order_id} has been approved and processed.\n\n"
-        f"It will be sent to your UPI ID: {upi_id or 'on file'}.\n\n"
+        f"Your refund request for order {order_id} has been approved.\n\n"
+        f"Refund destination on file: {upi_id or 'not on file'}.\n\n"
         f"Thanks for your patience - ResolveAI Support"
     )
     _send_email(customer_email, f"Refund approved - Order {order_id}", body)
@@ -558,7 +564,11 @@ app_api = FastAPI()
 
 app_api.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[
+        "https://resolveai-hackathon.vercel.app",
+        "http://localhost:5173",
+    ],
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -566,6 +576,8 @@ app_api.add_middleware(
 
 # ---------------------------------------------------------------------------
 # 8a. Auth: signup / login (Supabase Auth)
+#     The profile row is created automatically by the Supabase trigger
+#     (handle_new_user), which reads upi_id from the user's metadata.
 # ---------------------------------------------------------------------------
 class SignupRequest(BaseModel):
     email: str
@@ -584,20 +596,26 @@ def signup(request: SignupRequest):
         result = supabase.auth.sign_up({
             "email": request.email,
             "password": request.password,
+            "options": {
+                "data": {
+                    "upi_id": request.upi_id
+                }
+            }
         })
         user = result.user
         if user is None:
-            return {"error": "Signup failed. The email may already be registered."}
-
-        supabase.table("profiles").insert({
-            "user_id": user.id,
-            "email": request.email,
-            "upi_id": request.upi_id,
-        }).execute()
-
-        return {"message": "Signup successful. Please check your email to confirm your account, then log in."}
+            raise HTTPException(
+                status_code=400,
+                detail="Signup failed. The email may already be registered."
+            )
+        return {
+            "message": "Signup successful. Please check your email to confirm your account, then log in."
+        }
+    except HTTPException:
+        raise
     except Exception as e:
-        return {"error": str(e)}
+        print(f"[SIGNUP ERROR] {e}")
+        raise HTTPException(status_code=400, detail="Signup failed. Please try again.")
 
 
 @app_api.post("/login")
@@ -663,15 +681,46 @@ def chat(request: MessageRequest, current_user=Depends(get_current_user)):
 
 
 # ---------------------------------------------------------------------------
-# 8c. Manager approval endpoints - clicked from the email
+# 8c. Manager review + decision endpoints
+#     Email links open a review page (GET, read-only). The manager must press
+#     a button, which sends a POST. Email scanners that prefetch links only
+#     trigger GET, so they cannot approve or reject anything.
 # ---------------------------------------------------------------------------
-@app_api.get("/refund/approve/{token}", response_class=HTMLResponse)
+@app_api.get("/refund/review/{token}", response_class=HTMLResponse)
+def review_refund(token: str):
+    pending = get_pending_refund(token)
+    if not pending:
+        return HTMLResponse("<h3>Invalid or expired approval link.</h3>", status_code=404)
+    if pending["status"] != "pending":
+        return HTMLResponse(f"<h3>This refund was already {escape(str(pending['status']))}.</h3>")
+
+    order_id = escape(str(pending["order_id"]))
+    reasoning = escape(str(pending["reasoning"]))
+    upi = escape(str(pending.get("upi_id") or "not on file"))
+
+    return HTMLResponse(f"""<!doctype html>
+<html>
+<body style="font-family: sans-serif; max-width: 480px; margin: 40px auto;">
+  <h3>Refund review - Order {order_id}</h3>
+  <p><b>Reason:</b> {reasoning}</p>
+  <p><b>Refund destination (UPI ID):</b> {upi}</p>
+  <form method="post" action="/refund/approve/{token}" style="display: inline;">
+    <button type="submit">Approve refund</button>
+  </form>
+  <form method="post" action="/refund/reject/{token}" style="display: inline;">
+    <button type="submit">Reject</button>
+  </form>
+</body>
+</html>""")
+
+
+@app_api.post("/refund/approve/{token}", response_class=HTMLResponse)
 def approve_refund(token: str):
     pending = get_pending_refund(token)
     if not pending:
         return HTMLResponse("<h3>Invalid or expired approval link.</h3>", status_code=404)
     if pending["status"] != "pending":
-        return HTMLResponse(f"<h3>This refund was already {pending['status']}.</h3>")
+        return HTMLResponse(f"<h3>This refund was already {escape(str(pending['status']))}.</h3>")
 
     update_order_status_in_db(pending["order_id"], status="refunded")
     send_customer_approved_email(pending.get("customer_email"), pending["order_id"], pending.get("upi_id"))
@@ -680,19 +729,19 @@ def approve_refund(token: str):
         "order_id": pending["order_id"],
         "decision": "auto_resolve",
         "reasoning": pending["reasoning"],
-        "result": f"Refund approved by manager and sent to UPI {pending.get('upi_id') or 'not on file'}.",
+        "result": f"Refund approved by manager for UPI {pending.get('upi_id') or 'not on file'}. Payout not yet automated.",
     })
 
-    return HTMLResponse(f"<h3>Refund for order {pending['order_id']} approved and processed.</h3>")
+    return HTMLResponse(f"<h3>Refund for order {escape(str(pending['order_id']))} approved.</h3>")
 
 
-@app_api.get("/refund/reject/{token}", response_class=HTMLResponse)
+@app_api.post("/refund/reject/{token}", response_class=HTMLResponse)
 def reject_refund(token: str):
     pending = get_pending_refund(token)
     if not pending:
         return HTMLResponse("<h3>Invalid or expired approval link.</h3>", status_code=404)
     if pending["status"] != "pending":
-        return HTMLResponse(f"<h3>This refund was already {pending['status']}.</h3>")
+        return HTMLResponse(f"<h3>This refund was already {escape(str(pending['status']))}.</h3>")
 
     create_support_ticket(pending["order_id"], f"Manager rejected refund: {pending['reasoning']}")
     send_customer_rejected_email(pending.get("customer_email"), pending["order_id"], pending["reasoning"])
@@ -704,7 +753,7 @@ def reject_refund(token: str):
         "result": "Refund rejected by manager; escalated to support team.",
     })
 
-    return HTMLResponse(f"<h3>Refund for order {pending['order_id']} rejected and escalated to support.</h3>")
+    return HTMLResponse(f"<h3>Refund for order {escape(str(pending['order_id']))} rejected and escalated to support.</h3>")
 
 
 # ---------------------------------------------------------------------------
