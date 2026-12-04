@@ -17,15 +17,15 @@ Install:
 Required environment variables (set these in Render's Environment tab -
 do NOT hardcode them anywhere in this file):
     SUPABASE_URL           - your Supabase project URL
-    SUPABASE_KEY            - your Supabase SERVICE ROLE key (not the public/anon key -
+    SUPABASE_KEY           - your Supabase SERVICE ROLE key (not the public/anon key -
                                needed so the backend can write regardless of RLS policies)
     GOOGLE_API_KEY         - Gemini API key used by langchain-google-genai
-    GMAIL_ADDRESS           - the Gmail address that will send approval emails
-    GMAIL_APP_PASSWORD      - a Gmail "App Password" (generate at
+    GMAIL_ADDRESS          - the Gmail address that will send approval emails
+    GMAIL_APP_PASSWORD     - a Gmail "App Password" (generate at
                                https://myaccount.google.com/apppasswords,
                                requires 2-Step Verification to be turned on)
-    MANAGER_EMAIL           - where refund-approval emails should be sent
-    BASE_URL                - public base URL of this API, used to build the
+    MANAGER_EMAIL          - where refund-approval emails should be sent
+    BASE_URL               - public base URL of this API, used to build the
                                approve/reject links in the email
                                (e.g. https://resolveai-hackathon.onrender.com)
 
@@ -563,6 +563,7 @@ app_api.add_middleware(
         "https://resolveai-hackathon.vercel.app",
         "http://localhost:5173",
     ],
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -570,6 +571,8 @@ app_api.add_middleware(
 
 # ---------------------------------------------------------------------------
 # 8a. Auth: signup / login (Supabase Auth)
+#     The profile row is created automatically by the Supabase trigger
+#     (handle_new_user), which reads upi_id from the user's metadata.
 # ---------------------------------------------------------------------------
 class SignupRequest(BaseModel):
     email: str
@@ -588,20 +591,26 @@ def signup(request: SignupRequest):
         result = supabase.auth.sign_up({
             "email": request.email,
             "password": request.password,
+            "options": {
+                "data": {
+                    "upi_id": request.upi_id
+                }
+            }
         })
         user = result.user
         if user is None:
-            return {"error": "Signup failed. The email may already be registered."}
-
-        supabase.table("profiles").insert({
-            "user_id": user.id,
-            "email": request.email,
-            "upi_id": request.upi_id,
-        }).execute()
-
-        return {"message": "Signup successful. Please check your email to confirm your account, then log in."}
+            raise HTTPException(
+                status_code=400,
+                detail="Signup failed. The email may already be registered."
+            )
+        return {
+            "message": "Signup successful. Please check your email to confirm your account, then log in."
+        }
+    except HTTPException:
+        raise
     except Exception as e:
-        return {"error": str(e)}
+        print(f"[SIGNUP ERROR] {e}")
+        raise HTTPException(status_code=400, detail="Signup failed. Please try again.")
 
 
 @app_api.post("/login")
